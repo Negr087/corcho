@@ -31,8 +31,10 @@
   </div>
   <button class="btn ghost" id="pushBtn" style="display:none" title="Avisos de recordatorios en este dispositivo">🔕</button>
   <button class="btn ghost" id="themeToggle" title="Cambiar tema">🌙</button>
+  <button class="btn ghost" id="trashBtn" title="Papelera: notas borradas hace poco">🗑️</button>
   <button class="btn ghost" id="exportBtn" title="Descargar un backup de todas las notas">Backup</button>
   <button class="btn ghost" id="importBtn" title="Restaurar notas desde un backup">Importar</button>
+  <button class="btn ghost" id="photoBtn" title="Clavar una foto (también podés pegarla con Ctrl+V o arrastrarla al corcho)">📷 Foto</button>
   <button class="btn accent" id="addBtn">+ Nueva nota</button>
   <div class="user" id="userBox" style="display:none">
     <img id="userAvatar" alt="">
@@ -69,16 +71,26 @@
     <button class="tool" data-tool="eraser" title="Goma (E)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
     </button>
+    <button class="tool" id="stickerBtn" title="Stickers (S)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5z"/><path d="M15 3v6h6M8 13s1.2 2.5 4 2.5S16 13 16 13M9 9h.01"/></svg>
+    </button>
     <div class="tool-opts" id="toolOpts">
       <div class="ink-colors" id="inkColors"></div>
       <button class="ink-size" id="inkSize" title="Grosor"><span></span></button>
     </div>
+  </div>
+  <div class="sticker-panel" id="stickerPanel"></div>
+  <div class="drop-hint" id="dropHint">Soltá la foto para clavarla acá</div>
+  <div class="arrange-menu" id="arrangeMenu">
+    <button data-arrange="tags">🏷️ Por etiqueta</button>
+    <button data-arrange="links">🧵 Por hilos</button>
   </div>
   <div class="canvas-controls">
     <button id="zoomOut" title="Alejar">−</button>
     <span class="zoom-label" id="zoomLabel">100%</span>
     <button id="zoomIn" title="Acercar">+</button>
     <button class="center-btn" id="centerBtn" title="Centrar vista">Centrar</button>
+    <button class="center-btn" id="arrangeBtn" title="Acomodar todas las notas">Ordenar</button>
   </div>
 </main>
 
@@ -89,6 +101,7 @@
     <input class="field" id="titleInput" placeholder="Ponele un nombre…" />
     <label>Nota</label>
     <textarea id="bodyInput" placeholder="Pegá o escribí lo que quieras guardar…"></textarea>
+    <div class="list-help"><button type="button" class="chip" id="listBtn">☑ Lista</button><span>o empezá un renglón con “- ” para tener algo que tildar</span></div>
     <label>Etiquetas (opcional)</label>
     <input class="field" id="tagsInput" placeholder="ej: idea, cliente, inspiración" />
     <label>Tipo de papel</label>
@@ -108,6 +121,15 @@
   <div class="sheet detail" id="detailContent"></div>
 </div>
 
+<div class="overlay" id="trashOverlay">
+  <div class="sheet">
+    <h2>Papelera</h2>
+    <div id="trashList"></div>
+    <div class="row"><button class="btn" id="trashClose">Cerrar</button></div>
+  </div>
+</div>
+
+<input type="file" id="photoFile" accept="image/*" multiple style="display:none" />
 <input type="file" id="importFile" accept="application/json" style="display:none" />
 <div class="toast" id="toast"></div>
 

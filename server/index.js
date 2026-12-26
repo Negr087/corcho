@@ -18,7 +18,12 @@ const crypto = require("crypto");
 const session = require("express-session");
 const {
   IMAGES_DIR,
+  PREVIEWS_DIR,
   getNote,
+  getNoteOrTrashed,
+  listTrash,
+  setNoteItem,
+  updateNotePositions,
   listNotes,
   createNote,
   updateNote,
@@ -40,8 +45,10 @@ const {
   removePushSubscription,
 } = require("./db");
 const { startBot } = require("./bot");
-const { startReminders, pushEnabled, snoozeTarget } = require("./reminders");
+const { startReminders, pushEnabled, snoozeTarget, TRASH_DAYS } = require("./reminders");
 const { bus } = require("./events");
+const { sniffImage } = require("./images");
+const { withPreviews } = require("./linkPreview");
 const {
   passport,
   configurePassport,
@@ -89,7 +96,19 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.static(path.join(__dirname, "..", "public")));
+app.use(
+  express.static(path.join(__dirname, "..", "public"), {
+    setHeaders: (res, file) => {
+      // no llevan ?v=..., asi que Cloudflare no los tiene que guardar: si no,
+      // los cambios del service worker tardan horas en llegar
+      if (/(sw\.js|manifest\.webmanifest)$/.test(file)) res.set("Cache-Control", "no-cache");
+    },
+  })
+);
+
+// Compartir desde otra app (share_target del manifest). Lo atiende el service
+// worker en el dispositivo; si llega hasta aca es que todavia no estaba activo.
+app.post("/share", (req, res) => res.redirect(303, "/?share=error"));
 
 app.get("/login", (req, res) => {
   if (req.isAuthenticated()) return res.redirect("/");
@@ -139,11 +158,12 @@ app.get("/", ensureAuthPage, (req, res) => {
 });
 
 app.get("/api/notes", ensureAuthApi, (req, res) => {
-  res.json(listNotes(req.user.boardOwner));
+  const owner = req.user.boardOwner;
+  res.json(withPreviews(listNotes(owner), owner));
 });
 
 // Tipos de papel validos ("" = automatico, lo decide la web segun el contenido)
-const PAPERS = ["", "card", "postit", "notebook", "receipt", "index", "polaroid"];
+const PAPERS = ["", "card", "postit", "notebook", "receipt", "index", "polaroid", "clipping", "cinema", "postcard", "napkin"];
 const cleanPaper = (p) => (PAPERS.includes(p) ? p : undefined);
 
 app.post("/api/notes", ensureAuthApi, ensureWriteAccess, (req, res) => {
@@ -164,6 +184,32 @@ app.post("/api/notes", ensureAuthApi, ensureWriteAccess, (req, res) => {
   });
   res.status(201).json(note);
 });
+
+// Foto subida desde la web: el cuerpo del pedido es la imagen tal cual.
+app.post(
+  "/api/notes/photo",
+  ensureAuthApi,
+  ensureWriteAccess,
+  express.raw({ type: "image/*", limit: "15mb" }),
+  (req, res) => {
+    const ext = sniffImage(req.body);
+    if (!ext) return res.status(400).json({ error: "se esperaba una imagen (png, jpg, gif o webp)" });
+    const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+    const coord = (v) => (typeof v === "string" && v !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined);
+    const imagePath = crypto.randomUUID() + "." + ext;
+    fs.writeFileSync(path.join(IMAGES_DIR, imagePath), req.body);
+    const note = createNote({
+      title: str(req.query.title, 200),
+      body: str(req.query.body, 4000),
+      x: coord(req.query.x),
+      y: coord(req.query.y),
+      source: "web",
+      owner: req.user.boardOwner,
+      imagePath,
+    });
+    res.status(201).json(note);
+  }
+);
 
 const IMAGE_DATA_URL = /^data:image\/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=]+)$/;
 
@@ -214,6 +260,11 @@ app.post(IMPORT_PATH, ensureAuthApi, ensureWriteAccess, (req, res) => {
     if (!m || !MARK_KINDS.includes(m.kind)) continue;
     const fields = cleanMark(m, m.kind);
     if (!fields) continue;
+    // stickers pegados a una nota: apuntan a la nota recien importada
+    if (fields.data.note) {
+      if (!idMap.has(fields.data.note)) continue;
+      fields.data.note = idMap.get(fields.data.note);
+    }
     createMark(req.user.boardOwner, { kind: m.kind, ...fields, created: num(m.created) });
     marks++;
   }
@@ -226,6 +277,28 @@ app.put("/api/notes/:id", ensureAuthApi, ensureWriteAccess, (req, res) => {
   const note = updateNote(req.params.id, req.user.boardOwner, fields);
   if (!note) return res.status(404).json({ error: "no encontrada" });
   res.json(note);
+});
+
+// Ordenar el corcho: mueve muchas notas juntas.
+app.patch("/api/notes/positions", ensureAuthApi, ensureWriteAccess, (req, res) => {
+  const list = (req.body || {}).positions;
+  if (!Array.isArray(list) || !list.every((p) => p && typeof p.id === "string" && isNum(p.x) && isNum(p.y))) {
+    return res.status(400).json({ error: "se esperaba { positions: [{ id, x, y }] }" });
+  }
+  res.json({ moved: updateNotePositions(req.user.boardOwner, list) });
+});
+
+// Tildar un item de una lista. Se manda tambien el texto del item: si la nota
+// cambio mientras tanto, no se tilda otra cosa por error.
+app.patch("/api/notes/:id/item", ensureAuthApi, ensureWriteAccess, (req, res) => {
+  const { line, text, checked } = req.body || {};
+  if (!Number.isInteger(line) || typeof text !== "string") {
+    return res.status(400).json({ error: "line y text requeridos" });
+  }
+  const note = setNoteItem(req.params.id, req.user.boardOwner, line, text, !!checked);
+  if (note === null) return res.status(404).json({ error: "no encontrada" });
+  if (note === false) return res.status(409).json({ error: "la lista cambio" });
+  res.status(204).end();
 });
 
 app.patch("/api/notes/:id/position", ensureAuthApi, ensureWriteAccess, (req, res) => {
@@ -283,7 +356,7 @@ app.delete("/api/links/:id", ensureAuthApi, ensureWriteAccess, (req, res) => {
 });
 
 // --- marcador y textos sueltos escritos sobre el corcho ---
-const MARK_KINDS = ["stroke", "text"];
+const MARK_KINDS = ["stroke", "text", "sticker"];
 const MAX_STROKE_POINTS = 3000;
 const MAX_TEXT_LENGTH = 1000;
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -319,6 +392,13 @@ function cleanMark(input, kind, partial = false) {
         // seleccionan juntos
         group: typeof d.group === "string" && /^[\w-]{1,40}$/.test(d.group) ? d.group : undefined,
       };
+    } else if (kind === "sticker") {
+      if (typeof d.sticker !== "string" || !/^[a-z]{1,20}$/.test(d.sticker)) return null;
+      out.data = {
+        sticker: d.sticker,
+        rot: isNum(d.rot) ? Math.max(-180, Math.min(180, Math.round(d.rot))) : 0,
+        note: typeof d.note === "string" && /^[\w-]{1,40}$/.test(d.note) ? d.note : undefined,
+      };
     } else {
       if (typeof d.text !== "string" || !d.text.trim() || d.text.length > MAX_TEXT_LENGTH) return null;
       out.data = { text: d.text };
@@ -333,7 +413,7 @@ app.get("/api/marks", ensureAuthApi, (req, res) => {
 
 app.post("/api/marks", ensureAuthApi, ensureWriteAccess, (req, res) => {
   const body = req.body || {};
-  if (!MARK_KINDS.includes(body.kind)) return res.status(400).json({ error: "kind tiene que ser 'stroke' o 'text'" });
+  if (!MARK_KINDS.includes(body.kind)) return res.status(400).json({ error: "kind tiene que ser 'stroke', 'text' o 'sticker'" });
   const fields = cleanMark(body, body.kind);
   if (!fields) return res.status(400).json({ error: "marca invalida" });
   res.status(201).json(createMark(req.user.boardOwner, { kind: body.kind, ...fields }));
@@ -342,7 +422,8 @@ app.post("/api/marks", ensureAuthApi, ensureWriteAccess, (req, res) => {
 app.patch("/api/marks/:id", ensureAuthApi, ensureWriteAccess, (req, res) => {
   const body = req.body || {};
   // el tipo no se puede cambiar; se usa solo para validar "data"
-  const kind = body.data && typeof body.data.text === "string" ? "text" : "stroke";
+  const d = body.data || {};
+  const kind = typeof d.text === "string" ? "text" : typeof d.sticker === "string" ? "sticker" : "stroke";
   const fields = cleanMark(body, kind, true);
   if (!fields) return res.status(400).json({ error: "marca invalida" });
   if (!updateMark(req.params.id, req.user.boardOwner, fields, kind)) return res.status(404).json({ error: "no encontrada" });
@@ -364,6 +445,11 @@ app.post("/api/marks/:id/restore", ensureAuthApi, ensureWriteAccess, (req, res) 
 app.delete("/api/notes/:id", ensureAuthApi, ensureWriteAccess, (req, res) => {
   if (!deleteNote(req.params.id, req.user.boardOwner)) return res.status(404).json({ error: "no encontrada" });
   res.status(204).end();
+});
+
+// La papelera es del dueño: los invitados de solo lectura no la ven.
+app.get("/api/trash", ensureAuthApi, ensureWriteAccess, (req, res) => {
+  res.json({ days: TRASH_DAYS, notes: listTrash(req.user.boardOwner) });
 });
 
 app.post("/api/notes/:id/restore", ensureAuthApi, ensureWriteAccess, (req, res) => {
@@ -423,9 +509,17 @@ app.get("/api/events", ensureAuthApi, (req, res) => {
 });
 
 app.get("/media/:id", ensureAuthApi, (req, res) => {
-  const note = getNote(req.params.id, req.user.boardOwner);
+  const find = req.user.readOnly ? getNote : getNoteOrTrashed; // la papelera muestra las fotos
+  const note = find(req.params.id, req.user.boardOwner);
   if (!note || !note.image_path) return res.status(404).end();
   res.sendFile(path.join(IMAGES_DIR, note.image_path), (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+});
+
+app.get("/preview-image/:file", ensureAuthApi, (req, res) => {
+  if (!/^[0-9a-f]{40}\.(png|jpg|gif|webp)$/.test(req.params.file)) return res.status(404).end();
+  res.sendFile(path.join(PREVIEWS_DIR, req.params.file), { headers: { "Cache-Control": "private, max-age=2592000, immutable" } }, (err) => {
     if (err && !res.headersSent) res.status(404).end();
   });
 });

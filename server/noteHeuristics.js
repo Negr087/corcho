@@ -1,3 +1,5 @@
+const { parseItems } = require("./checklist");
+
 const TAG_RULES = [
   { tag: "tarea", keywords: ["tengo que", "hay que", "no me olvide", "no me olvidar", "pendiente", "recordar", "recordatorio", "acordarme"] },
   { tag: "idea", keywords: ["idea", "se me ocurrio", "se me ocurre", "pense", "podriamos", "propuesta"] },
@@ -40,6 +42,15 @@ function deriveTags(text) {
 
 function deriveNote(text) {
   const body = text.trim();
+  const items = parseItems(body);
+  if (items.length) {
+    // Lista: el titulo es el renglon de arriba (y no se repite en el texto)
+    const [first, ...rest] = body.split(/\r?\n/);
+    const headed = items[0].line > 0;
+    const title = headed ? deriveTitle(first).replace(/:$/, "") : "Lista";
+    const whole = headed && !title.endsWith("…") && first.trim().replace(/[.:!?]+$/, "") === title;
+    return { title, body: whole ? rest.join("\n").trim() : body, tags: deriveTags(body) };
+  }
   return {
     title: deriveTitle(body),
     body,

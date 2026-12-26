@@ -11,7 +11,9 @@ Corcho de notas multiusuario con backend propio: cada quien inicia sesión con G
 - `server/noteHeuristics.js` — título/etiquetas automáticos y el parser de fechas en español ("mañana a las 10", "en media hora"...).
 - `server/views/app.html` + `public/app.js` + `public/app.css` — el corcho (la página está protegida y redirige a `/login` si no hay sesión).
 - `server/views/login.html` — pantalla de login con Google.
-- `public/sw.js` — service worker: cachea íconos y muestra las notificaciones push.
+- `server/checklist.js` — listas tildables: el estado vive en el texto (`- [x] leche`).
+- `server/linkPreview.js` — vista previa de los links de las notas. El server abre las URLs, así que solo se conecta a direcciones públicas (nunca a la red local). Las fotos quedan en `data/previews/`.
+- `public/sw.js` — service worker: cachea íconos, muestra las notificaciones push y recibe lo que se comparte desde otras apps.
 - `data/corcho.db` — SQLite (vía el módulo nativo `node:sqlite` de Node 22+, sin dependencias que compilar). Cada nota tiene un `owner` (email) — las consultas siempre filtran por el usuario logueado.
 - Transcripción de audio: 100% local con Whisper (`@huggingface/transformers`, corre en CPU vía ONNX), sin API keys ni costo por uso. `ffmpeg-static` convierte el audio de Telegram (OGG/Opus) a WAV antes de transcribir.
 
@@ -68,6 +70,8 @@ Corcho de notas multiusuario con backend propio: cada quien inicia sesión con G
 - Respondé (reply) a un mensaje del bot con texto nuevo → se edita esa nota.
 - "recordame mañana a las 10 que..." → se detecta solo y se pone el recordatorio.
 - `/listar` — últimas 5 notas.
+- Un texto con renglones que empiezan con `- ` es una **lista**: el bot responde con un botón por ítem para tildarlo.
+- `/lista` — trae la última lista con cosas sin tildar (también las hechas en la web).
 - `/borrar` — borra la última nota que mandaste (con botón para deshacer).
 - `/recordar <cuándo>` — pone un recordatorio a la nota respondida o a la última.
 - Los recordatorios llegan con botones **✓ Hecha / +1 hora / Mañana 9hs**.
@@ -77,9 +81,16 @@ Corcho de notas multiusuario con backend propio: cada quien inicia sesión con G
 - Arrastrá el corcho para moverte; rueda + Ctrl (o pellizco con dos dedos en el celular) para hacer zoom.
 - Cada nota tiene su papel según lo que dice: las fotos son **polaroids**, las compras **tickets**, las tareas y recordatorios **fichas**, lo corto **post-its** y lo largo **hojas de cuaderno**. Se puede elegir otro a mano en "Tipo de papel" al editar.
 - **Hilos rojos:** arrastrá la chinche (o la cinta o el clip) de una nota hasta otra para unirlas. Tocá un hilo para cortarlo. Al abrir una nota se ven las notas con las que está conectada y podés saltar a ellas.
+- También hay papeles que se eligen a mano: **entrada de cine**, **postal** y **servilleta**.
+- **Listas:** los renglones que empiezan con `- ` se pueden tildar en la tarjeta o al abrir la nota.
+- **Fotos:** botón 📷, pegar con Ctrl+V o arrastrar el archivo al corcho.
+- **Links:** una nota con una URL muestra un recorte con el título y la foto de la página; si es solo el link, toda la nota es un **recorte de diario**.
+- **Stickers** (S): se arrastran desde el panel. Sobre una nota quedan pegados y se mueven con ella.
+- **Ordenar** acomoda las notas por etiqueta o por hilos (se puede deshacer).
+- **Compartir** hacia corcho desde otras apps: en Android, con la app instalada desde Chrome. iOS no lo permite.
 - Las notas hechas llevan un sello de **HECHO**.
 - Filtrá por etiqueta o ocultá las notas hechas con los botones de arriba a la izquierda.
-- Al borrar una nota aparece **Deshacer**; las borradas quedan 7 días en la papelera y después se eliminan solas.
+- Al borrar una nota aparece **Deshacer**; las borradas quedan 7 días en la papelera (🗑️), desde donde se pueden restaurar, y después se eliminan solas.
 - 🔔 activa las notificaciones de recordatorios en ese dispositivo (requiere `VAPID_*` en `.env`).
 - **Backup** descarga todas las notas (con fotos e hilos) en un JSON; **Importar** lo restaura.
 - Los cambios (incluidas las notas que llegan por Telegram) aparecen solos, sin recargar.
@@ -90,7 +101,7 @@ Corcho de notas multiusuario con backend propio: cada quien inicia sesión con G
 npm test
 ```
 
-Prueban el parser de fechas de los recordatorios (`test/noteHeuristics.test.js`).
+Prueban el parser de fechas de los recordatorios, las listas y las vistas previas de links. Con `CORCHO_DATA_DIR=/otra/carpeta` se levanta la app con otra base, para probar sin tocar la real.
 
 ## Notas técnicas
 

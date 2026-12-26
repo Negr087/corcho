@@ -75,6 +75,9 @@ function fitAll(){
   for (const m of marks){
     if (m.kind === "stroke"){
       for (const [px, py] of m.data.points){ xs.push(px - 40, px + 40); ys.push(py - 60, py + 40); }
+    } else if (m.kind === "sticker"){
+      if (m.data.note) continue; // va con su nota
+      xs.push(m.x - m.size / 2 - 40, m.x + m.size / 2 + 40); ys.push(m.y - m.size / 2 - 60, m.y + m.size / 2 + 40);
     } else {
       const lines = m.data.text.split("\n");
       const longest = Math.max(...lines.map(l => l.length));
@@ -231,7 +234,7 @@ function srcBadge(n){
 }
 
 function anyOverlayOpen(){
-  return $("#editOverlay").classList.contains("open") || $("#detailOverlay").classList.contains("open");
+  return !!document.querySelector(".overlay.open");
 }
 
 // --- cada nota en su papel ---
@@ -243,6 +246,10 @@ const PAPERS = {
   index:      "Ficha",
   receipt:    "Ticket",
   polaroid:   "Polaroid",
+  clipping:   "Recorte de diario",
+  cinema:     "Entrada de cine",
+  postcard:   "Postal",
+  napkin:     "Servilleta",
 };
 const PIN_COLORS = ["#D63B2F", "#2F6FD6", "#2E9E5B", "#E0B21B", "#D97A3F", "#8A4FC7", "#2B2B2B"];
 const TAPE_COLORS = ["rgba(240,226,190,.72)", "rgba(196,224,214,.72)", "rgba(244,196,196,.72)", "rgba(206,214,240,.72)"];
@@ -253,12 +260,87 @@ function paperOf(n){
   if (n.paper && PAPERS[n.paper]) return n.paper;
   if (n.image_path) return "polaroid";
   const tags = norm(n.tags);
+  // la nota es (casi) solo un link: un recorte de diario
+  if (n.preview && textWithoutUrl(n).length < 90) return "clipping";
   if (/\bcompras?\b/.test(tags)) return "receipt";
+  if (parseItems(n.body).length) return "index";
   if (n.remind_at || /\btareas?\b/.test(tags)) return "index";
   const len = ((n.title || "") + (n.body || "")).length;
   if (len > 220) return "notebook";
   if (len <= 90) return "postit";
   return ["card", "postit", "notebook"][hash(n.id) % 3];
+}
+// --- listas tildables ---
+// "- leche" es un item pendiente y "- [x] leche" uno tildado: el estado vive
+// en el texto. OJO: server/checklist.js tiene la misma expresion; van juntas.
+const ITEM_RE = /^(\s*)(?:[-*•]\s+(?:\[([ xX]?)\]\s+)?|\[([ xX]?)\]\s+)(\S.*)$/;
+function parseItems(body){
+  const items = [];
+  (body || "").split(/\r?\n/).forEach((raw, line) => {
+    const m = raw.match(ITEM_RE);
+    if (m) items.push({ line, text: m[4].trim(), checked: (m[2] || m[3] || "").toLowerCase() === "x" });
+  });
+  return items;
+}
+const CARD_LIST_LINES = 10;
+// Texto de la nota con sus items como casillas. En la tarjeta (full = false)
+// se muestran los primeros renglones, salvo que se le haya dado un tamaño.
+function bodyHtml(n, full){
+  const items = new Map(parseItems(n.body).map(it => [it.line, it]));
+  const text = full ? linkify : esc;
+  if (!items.size) return text(full ? n.body : cardText(n));
+  const lines = (n.body || "").split(/\r?\n/);
+  const max = full || n.width || n.height ? lines.length : CARD_LIST_LINES;
+  const done = [...items.values()].filter(it => it.checked).length;
+  const rows = lines.slice(0, max).map((raw, i) => {
+    const it = items.get(i);
+    if (!it) return `<div class="li-text">${text(raw) || "&nbsp;"}</div>`;
+    return `<div class="li${it.checked ? " on" : ""}" data-line="${i}"><button class="li-box" role="checkbox" aria-checked="${it.checked}" aria-label="${esc(it.text)}"${isReadOnly ? " disabled" : ` data-item="${i}"`}></button><span>${text(it.text)}</span></div>`;
+  });
+  if (lines.length > max) rows.push(`<div class="li-more">… y ${lines.length - max} más</div>`);
+  return rows.join("") + `<div class="li-count">${done} de ${items.size}</div>`;
+}
+async function toggleItem(n, line){
+  const it = parseItems(n.body).find(x => x.line === line);
+  if (!it || isReadOnly) return;
+  const lines = n.body.split(/\r?\n/);
+  const m = lines[line].match(ITEM_RE);
+  lines[line] = `${m[1]}- [${it.checked ? " " : "x"}] ${m[4]}`;
+  n.body = lines.join("\n");
+  // se actualizan la tarjeta y el detalle en el lugar, sin redibujar el corcho
+  const card = cardEl(n.id);
+  const spots = [card && card.querySelector(".body"), document.querySelector(`#detailContent [data-note="${CSS.escape(n.id)}"]`)];
+  spots.forEach((el, i) => { if (el) el.innerHTML = bodyHtml(n, i === 1); });
+  try{
+    const r = checkAuth(await fetch("/api/notes/" + encodeURIComponent(n.id) + "/item", {
+      method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ line, text: it.text, checked: !it.checked })
+    }));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+  }catch(err){
+    toast("No se pudo guardar: la lista cambió o no hay conexión");
+    $("#detailOverlay").classList.remove("open");
+    await loadNotes().then(render).catch(() => {});
+  }
+}
+
+// --- recortes: vista previa del link de una nota ---
+function textWithoutUrl(n){
+  const title = /^https?:/i.test(n.title || "") ? "" : (n.title || "");
+  return (title + " " + (n.body || "").replace(n.preview.url, "")).trim();
+}
+// en la tarjeta el recorte reemplaza a la URL, que suelta no dice nada
+function cardText(n){ return n.preview ? (n.body || "").replace(n.preview.url, "").trim() : n.body; }
+function clipHtml(n, asLink){
+  const p = n.preview;
+  if (!p) return "";
+  const inner = `
+    <span class="clip-site">${esc(p.site)}</span>
+    ${p.title ? `<strong class="clip-title">${esc(p.title)}</strong>` : ""}
+    ${p.image ? `<img src="/preview-image/${esc(p.image)}" alt="" draggable="false" loading="lazy">` : ""}
+    ${p.description ? `<span class="clip-desc">${esc(p.description)}</span>` : ""}`;
+  return asLink
+    ? `<a class="clipping" href="${esc(p.url)}" target="_blank" rel="noopener">${inner}</a>`
+    : `<div class="clipping">${inner}</div>`;
 }
 function fastenerHtml(n, paper){
   const title = isReadOnly ? "" : ` title="Arrastrá desde acá hasta otra nota para unirlas con un hilo"`;
@@ -289,8 +371,9 @@ function createCardEl(n){
     <button class="del" data-del="${n.id}" title="Sacar del corcho">×</button>
     <button class="check" data-done="${n.id}" title="Marcar como hecha">✓</button>
     ${n.image_path?`<img class="thumb" src="/media/${n.id}" alt="" draggable="false">`:""}
-    ${n.title?`<h3>${esc(n.title)}</h3>`:""}
-    <div class="body">${esc(n.body)}</div>
+    ${n.title && !(n.preview && /^https?:/i.test(n.title))?`<h3>${esc(n.title)}</h3>`:""}
+    <div class="body${parseItems(n.body).length ? " list" : ""}">${bodyHtml(n, false)}</div>
+    ${clipHtml(n, false)}
     ${n.tags?`<div class="tags">${esc(n.tags)}</div>`:""}
     ${n.remind_at && !n.reminded?`<div class="reminder">⏰ ${fdatetime(n.remind_at)}</div>`:""}
     <div class="date">${srcBadge(n)}${fdate(n.created)}</div>
@@ -304,7 +387,7 @@ function createCardEl(n){
 }
 
 function onCardPointerDown(e, note, el){
-  if (e.target.closest(".del") || e.target.closest(".check") || e.target.closest(".resize-handle")) return;
+  if (e.target.closest(".del") || e.target.closest(".check") || e.target.closest(".resize-handle") || e.target.closest("[data-item]")) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   e.stopPropagation();
   if (isReadOnly){ openDetail(note, el); return; }
@@ -439,6 +522,7 @@ function render(){
       });
     }
   }
+  renderStickers(); // recien ahora existen las tarjetas donde van pegados
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.classList.add("strings");
   svg.id = "strings";
@@ -714,7 +798,7 @@ function inkPath(points, size, pen){
   return d + "Z";
 }
 
-function markEl(id){ return document.querySelector(`#marks [data-mark="${CSS.escape(id)}"]`); }
+function markEl(id){ return document.querySelector(`#world [data-mark="${CSS.escape(id)}"]`); }
 function createTextEl(m){
   const el = document.createElement("div");
   el.className = "mark-text";
@@ -740,6 +824,7 @@ function renderMarks(){
       layer.appendChild(createTextEl(m));
     }
   }
+  renderStickers();
   drawSelection();
 }
 
@@ -1233,6 +1318,470 @@ async function finishTextEdit(cancel = false){
   });
 }
 
+// --- stickers ---
+// Se arrastran desde el panel. Si caen sobre una nota quedan pegados a ella
+// (van dentro de la tarjeta y se mueven juntos); si no, quedan en el corcho.
+const st = (body) => `<svg viewBox="0 0 100 100" aria-hidden="true">${body}</svg>`;
+const word = (txt, w, bg) => st(`<rect x="${50 - w / 2}" y="30" width="${w}" height="40" rx="9" fill="${bg}"/><text x="50" y="58" text-anchor="middle" font-family="Inter,system-ui,sans-serif" font-weight="800" font-size="21" fill="#fff" textLength="${w - 14}" lengthAdjust="spacingAndGlyphs">${txt}</text>`);
+const STICKERS = {
+  star:   { n: "Estrella", svg: st(`<path d="M50 8l12.6 26.6 29.2 3.6-21.5 20.1 5.6 28.9L50 73l-25.9 14.200 5.6-28.9L8.200 38.200l29.200-3.600z" fill="#F7C331" stroke="#D99A12" stroke-width="3" stroke-linejoin="round"/>`) },
+  heart:  { n: "Corazón", svg: st(`<path d="M50 88C20 66 8 50 8 33 8 19 18 11 29 11c9 0 17 5 21 14 4-9 12-14 21-14 11 0 21 8 21 22 0 17-12 33-42 55z" fill="#E2394B"/><path d="M22 33c0-6 4-10 9-10" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="5" stroke-linecap="round"/>`) },
+  smile:  { n: "Carita", svg: st(`<circle cx="50" cy="50" r="41" fill="#FFD43B"/><circle cx="36" cy="41" r="5.5" fill="#3b2a10"/><circle cx="64" cy="41" r="5.5" fill="#3b2a10"/><path d="M29 58c5 12 12 17 21 17s16-5 21-17" fill="none" stroke="#3b2a10" stroke-width="5.5" stroke-linecap="round"/>`) },
+  fire:   { n: "Fuego", svg: st(`<path d="M52 6c4 18 28 28 28 54 0 18-13 32-30 32S20 78 20 61c0-13 7-20 12-29 3 6 6 9 9 10 3-12 2-24 11-36z" fill="#F0592A"/><path d="M51 48c3 10 13 14 13 26 0 9-6 15-14 15s-14-6-14-14c0-8 5-11 7-17 2 3 3 4 5 5 1-6 1-10 3-15z" fill="#FFC93C"/>`) },
+  bolt:   { n: "Rayo", svg: st(`<path d="M58 6L20 56h24l-6 38 42-54H55z" fill="#FFCF33" stroke="#DB9A0F" stroke-width="3" stroke-linejoin="round"/>`) },
+  flower: { n: "Flor", svg: st(`<g fill="#F48FB1"><circle cx="50" cy="24" r="17"/><circle cx="75" cy="42" r="17"/><circle cx="65" cy="71" r="17"/><circle cx="35" cy="71" r="17"/><circle cx="25" cy="42" r="17"/></g><circle cx="50" cy="50" r="15" fill="#FBC02D"/>`) },
+  sun:    { n: "Sol", svg: st(`<path d="M50 6v14M50 80v14M6 50h14M80 50h14M19 19l10 10M71 71l10 10M81 19L71 29M29 71L19 81" stroke="#F59F00" stroke-width="7" stroke-linecap="round"/><circle cx="50" cy="50" r="23" fill="#FFC42E"/>`) },
+  coffee: { n: "Café", svg: st(`<path d="M70 44h8c16 0 16 26-2 26h-8" fill="none" stroke="#7A4B2A" stroke-width="7"/><path d="M18 38h54v28c0 13-9 21-20 21H38c-11 0-20-8-20-21z" fill="#8D5A34"/><path d="M34 28c-6-7 6-10 0-18M54 28c-6-7 6-10 0-18" fill="none" stroke="#A98B73" stroke-width="5" stroke-linecap="round"/>`) },
+  check:  { n: "Tilde", svg: st(`<circle cx="50" cy="50" r="41" fill="#2E9E5B"/><path d="M29 52l14 15 28-32" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>`) },
+  alert:  { n: "Atención", svg: st(`<path d="M50 10L93 86H7z" fill="#E5392F" stroke="#E5392F" stroke-width="8" stroke-linejoin="round"/><path d="M50 36v24" stroke="#fff" stroke-width="9" stroke-linecap="round"/><circle cx="50" cy="74" r="5.5" fill="#fff"/>`) },
+  arrow:  { n: "Flecha", svg: st(`<path d="M10 62C26 30 50 26 74 40" fill="none" stroke="#2457A6" stroke-width="10" stroke-linecap="round"/><path d="M62 18l24 28-36 8" fill="none" stroke="#2457A6" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>`) },
+  urgent: { n: "Urgente", svg: word("URGENTE", 96, "#D32F2F") },
+  idea:   { n: "Idea", svg: word("¡IDEA!", 80, "#7B4FC9") },
+  genial: { n: "Genial", svg: word("¡GENIAL!", 94, "#0E8A7D") },
+};
+const STICKER_SIZE = 84, MIN_STICKER = 32, MAX_STICKER = 320;
+let selectedSticker = null;
+
+function createStickerEl(m){
+  const el = document.createElement("div");
+  el.className = "sticker" + (m.id && m.id === selectedSticker ? " sel" : "");
+  if (m.id) el.dataset.mark = m.id;
+  el.innerHTML = `<div class="sticker-art" style="transform:rotate(${Number(m.data.rot) || 0}deg)">${STICKERS[m.data.sticker].svg}</div>
+    <button class="sticker-del" title="Despegar">×</button><div class="sticker-size" title="Arrastrá para agrandar o achicar"></div>`;
+  el.style.width = el.style.height = m.size + "px";
+  el.addEventListener("pointerdown", (e) => onStickerPointerDown(e, m, el));
+  return el;
+}
+function placeSticker(m, el){
+  const card = m.data.note && cardEl(m.data.note);
+  if (m.data.note && !card) return;
+  el.style.left = card ? `calc(50% + ${m.x}px)` : m.x + "px";
+  el.style.top = card ? `calc(50% + ${m.y}px)` : m.y + "px";
+  (card || document.getElementById("marks")).appendChild(el);
+}
+function renderStickers(){
+  document.querySelectorAll("#world .sticker").forEach(el => el.remove());
+  for (const m of marks) if (m.kind === "sticker" && STICKERS[m.data.sticker]) placeSticker(m, createStickerEl(m));
+}
+function selectSticker(id){
+  selectedSticker = id;
+  document.querySelectorAll("#world .sticker").forEach(el => el.classList.toggle("sel", el.dataset.mark === id));
+}
+document.addEventListener("pointerdown", (e) => {
+  if (selectedSticker && !e.target.closest(".sticker.sel")) selectSticker(null);
+}, true);
+
+// Donde queda un sticker que se solto en la pantalla: sobre una nota (con la
+// posicion relativa a su centro, descontando el giro) o suelto en el corcho.
+function stickerSpot(clientX, clientY){
+  const p = eventWorld({ clientX, clientY });
+  const hit = document.elementsFromPoint(clientX, clientY).map(x => x.closest(".card")).find(Boolean);
+  if (!hit) return { x: Math.round(p.x), y: Math.round(p.y), note: undefined };
+  const a = -rot(hit.dataset.id) * Math.PI / 180;
+  const dx = p.x - parseFloat(hit.style.left), dy = p.y - parseFloat(hit.style.top);
+  return {
+    x: Math.round(dx * Math.cos(a) - dy * Math.sin(a)),
+    y: Math.round(dx * Math.sin(a) + dy * Math.cos(a)),
+    note: hit.dataset.id,
+  };
+}
+async function saveSticker(id, next, undoLabel){
+  const m = marks.find(x => x.id === id);
+  if (!m) return;
+  const prev = { x: m.x, y: m.y, size: m.size, data: m.data };
+  Object.assign(m, next);
+  renderStickers(); applySearchFilter();
+  try{ await apiMarkUpdate(id, next); }catch(err){ toast("No se pudo guardar el sticker"); }
+  if (undoLabel) pushUndo(undoLabel, () => saveSticker(id, prev));
+}
+async function addSticker(name, clientX, clientY){
+  const { x, y, note } = stickerSpot(clientX, clientY);
+  const data = { sticker: name, rot: Math.round(Math.random() * 24 - 12), note };
+  try{
+    const m = await apiMarkCreate({ kind: "sticker", x, y, color: "#000000", size: STICKER_SIZE, data });
+    if (!marks.some(k => k.id === m.id)) marks.push(m);
+    renderStickers(); applySearchFilter();
+    $("#emptyState").style.display = "none";
+    const art = document.querySelector(`#world [data-mark="${CSS.escape(m.id)}"] .sticker-art`);
+    if (art && !REDUCE_MOTION) gsap.from(art, { scale: 1.7, opacity: 0, duration: 0.3, ease: "back.out(2)" });
+    pushUndo("Sticker despegado", () => removeMarks([m.id]));
+  }catch(err){ toast("No se pudo pegar el sticker"); }
+}
+// Sigue el puntero desde un pointerdown hasta que se suelta. Se escucha en
+// window porque al arrastrar un sticker cambia de lugar en el DOM.
+function trackPointer(e, onMove, onEnd){
+  const id = e.pointerId;
+  interacting = true;
+  const move = ev => { if (ev.pointerId === id) onMove(ev); };
+  const end = ev => {
+    if (ev.pointerId !== id) return;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    interacting = false;
+    onEnd(ev.type === "pointerup", ev);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+}
+function onStickerPointerDown(e, m, el){
+  // solo lectura u otra herramienta: el toque sigue de largo
+  if (isReadOnly || spaceDown || (e.pointerType === "mouse" && e.button !== 0)) return;
+  if (tool === "eraser"){ e.stopPropagation(); eraseCommit([m.id]); return; }
+  if (tool !== "move") return;
+  e.stopPropagation();
+  e.preventDefault();
+  if (e.target.closest(".sticker-del")){ selectSticker(null); eraseCommit([m.id]); return; }
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  if (e.target.closest(".sticker-size")){
+    const start = Math.max(8, Math.hypot(e.clientX - cx, e.clientY - cy));
+    let size = m.size;
+    trackPointer(e, ev => {
+      size = Math.round(Math.min(MAX_STICKER, Math.max(MIN_STICKER, m.size * Math.hypot(ev.clientX - cx, ev.clientY - cy) / start)));
+      el.style.width = el.style.height = size + "px";
+    }, () => { if (size !== m.size) saveSticker(m.id, { size }, "Tamaño deshecho"); });
+    return;
+  }
+  let moved = false, dx = 0, dy = 0;
+  trackPointer(e, ev => {
+    dx = ev.clientX - e.clientX; dy = ev.clientY - e.clientY;
+    if (!moved && Math.hypot(dx, dy) > 4){
+      moved = true;
+      el.classList.add("dragging");
+      $("#world").appendChild(el); // despegado: por encima de todas las notas
+    }
+    if (!moved) return;
+    const p = eventWorld({ clientX: cx + dx, clientY: cy + dy });
+    el.style.left = p.x + "px"; el.style.top = p.y + "px";
+  }, (ok) => {
+    if (!moved){ if (ok) selectSticker(m.id); return; }
+    if (!ok){ renderStickers(); applySearchFilter(); return; }
+    const { x, y, note } = stickerSpot(cx + dx, cy + dy);
+    saveSticker(m.id, { x, y, data: { ...m.data, note } }, "Movimiento deshecho");
+  });
+}
+
+$("#stickerPanel").innerHTML = Object.entries(STICKERS).map(([k, s]) => `<button data-sticker="${k}" title="${s.n}">${s.svg}</button>`).join("");
+function toggleStickerPanel(open){
+  const on = $("#stickerPanel").classList.toggle("open", open);
+  $("#stickerBtn").classList.toggle("on", on);
+}
+$("#stickerBtn").onclick = () => { if (tool !== "move") setTool("move"); toggleStickerPanel(); };
+// tocar uno lo pega en el centro de la pantalla; arrastrarlo, donde se suelte
+$("#stickerPanel").addEventListener("pointerdown", (e) => {
+  const b = e.target.closest("[data-sticker]");
+  if (!b || (e.pointerType === "mouse" && e.button !== 0)) return;
+  e.preventDefault();
+  let ghost = null;
+  trackPointer(e, ev => {
+    if (!ghost && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) > 6){
+      ghost = document.createElement("div");
+      ghost.className = "sticker-ghost";
+      ghost.style.width = ghost.style.height = STICKER_SIZE * zoom + "px";
+      ghost.innerHTML = STICKERS[b.dataset.sticker].svg;
+      document.body.appendChild(ghost);
+    }
+    if (ghost){ ghost.style.left = ev.clientX + "px"; ghost.style.top = ev.clientY + "px"; }
+  }, (ok, ev) => {
+    if (ghost) ghost.remove();
+    if (!ok) return;
+    const r = viewport.getBoundingClientRect();
+    if (!ghost){
+      addSticker(b.dataset.sticker, r.left + r.width / 2 + (Math.random() - .5) * 60, r.top + r.height / 2 + (Math.random() - .5) * 60);
+      return;
+    }
+    const p = $("#stickerPanel").getBoundingClientRect();
+    const backInPanel = ev.clientX >= p.left && ev.clientX <= p.right && ev.clientY >= p.top && ev.clientY <= p.bottom;
+    const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+    if (inside && !backInPanel) addSticker(b.dataset.sticker, ev.clientX, ev.clientY);
+  });
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#stickerPanel, #stickerBtn, .sticker")) toggleStickerPanel(false);
+  if (!e.target.closest("#arrangeMenu, #arrangeBtn")) $("#arrangeMenu").classList.remove("open");
+}, true);
+
+// --- fotos desde la web: boton, pegar o arrastrar ---
+const MAX_PHOTO_SIDE = 2000;
+// Achica la foto antes de subirla (las del celular pesan varios MB) y de paso
+// la endereza y convierte formatos como HEIC si el navegador los entiende.
+async function shrinkPhoto(blob){
+  if (blob.type === "image/gif") return blob; // para no perder la animacion
+  const url = URL.createObjectURL(blob);
+  try{
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const f = Math.min(1, MAX_PHOTO_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    if (f === 1 && blob.size < 1024 * 1024 && /^image\/(png|jpeg|webp)$/.test(blob.type)) return blob;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.naturalWidth * f)); c.height = Math.max(1, Math.round(img.naturalHeight * f));
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); // JPEG no tiene transparencia
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const out = await new Promise(res => c.toBlob(res, "image/jpeg", 0.86));
+    if (!out) throw new Error("sin conversion");
+    return out;
+  } finally { URL.revokeObjectURL(url); }
+}
+async function uploadPhoto(blob, { title = "", body = "", at } = {}){
+  const small = await shrinkPhoto(blob);
+  const q = new URLSearchParams({ title, body });
+  if (at){ q.set("x", Math.round(at.x)); q.set("y", Math.round(at.y)); }
+  const r = checkAuth(await fetch("/api/notes/photo?" + q, { method:"POST", headers:{"Content-Type": small.type}, body: small }));
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+function viewCenter(){
+  const r = viewport.getBoundingClientRect();
+  return screenToWorld(r.width / 2, r.height / 2);
+}
+async function addPhotos(files, at){
+  if (isReadOnly){ toast("Solo lectura"); return; }
+  const photos = [...files].filter(f => f.type.startsWith("image/"));
+  if (!photos.length){ toast("Eso no es una foto"); return; }
+  toast(photos.length === 1 ? "Revelando la foto…" : `Revelando ${photos.length} fotos…`, { duration: 20000 });
+  let ok = 0;
+  for (const f of photos){
+    try{
+      await uploadPhoto(f, { at: { x: at.x + ok * 60, y: at.y + ok * 40 } });
+      ok++;
+    }catch(err){ console.error(err); }
+  }
+  if (ok){ await loadNotes(); render(); }
+  toast(ok === photos.length ? "Clavada en el corcho ✓" : ok ? `Se clavaron ${ok} de ${photos.length} fotos` : "No se pudo subir la foto");
+}
+$("#photoBtn").onclick = () => $("#photoFile").click();
+$("#photoFile").onchange = (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (files.length) addPhotos(files, viewCenter());
+};
+document.addEventListener("paste", (e) => {
+  if (isTypingTarget(e.target) || anyOverlayOpen() || isReadOnly) return;
+  const files = [...((e.clipboardData && e.clipboardData.files) || [])].filter(f => f.type.startsWith("image/"));
+  if (!files.length) return;
+  e.preventDefault();
+  addPhotos(files, viewCenter());
+});
+const draggingFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+let dropHintTimer = null;
+document.addEventListener("dragover", (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault(); // si no, el navegador abre la foto en lugar del corcho
+  if (isReadOnly || anyOverlayOpen()){ e.dataTransfer.dropEffect = "none"; return; }
+  $("#dropHint").classList.add("show");
+  clearTimeout(dropHintTimer);
+  dropHintTimer = setTimeout(() => $("#dropHint").classList.remove("show"), 250);
+});
+document.addEventListener("drop", (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  if (isReadOnly || anyOverlayOpen()) return;
+  addPhotos(e.dataTransfer.files, e.target.closest("main") ? eventWorld(e) : viewCenter());
+});
+
+// --- lo compartido desde otra app (lo deja el service worker, ver sw.js) ---
+async function takeShared(){
+  if (!("caches" in window)) return;
+  const cache = await caches.open("corcho-share");
+  const metas = (await cache.keys()).filter(r => r.url.endsWith("/meta"));
+  let lastNote = null, count = 0, failed = false;
+  for (const req of metas){
+    const base = req.url.slice(0, -"meta".length);
+    const meta = await (await cache.match(req)).json();
+    const drop = async () => { for (const k of await cache.keys()) if (k.url.startsWith(base)) await cache.delete(k); };
+    // viejo (nunca se llego a abrir el corcho) o sin permiso para escribir
+    if (isReadOnly || Date.now() - meta.at > 24 * 60 * 60 * 1000){ await drop(); continue; }
+    try{
+      const title = (meta.title || "").trim().slice(0, 200);
+      const text = (meta.text || "").trim(), url = (meta.url || "").trim();
+      const body = [text, url && !text.includes(url) ? url : ""].filter(Boolean).join("\n");
+      // cada parte se saca del cache apenas se guarda: si algo falla a mitad
+      // de camino, al reintentar no se duplica lo que ya entro
+      for (let i = 0; i < meta.files; i++){
+        const file = await cache.match(base + i);
+        if (!file) continue;
+        lastNote = await uploadPhoto(await file.blob(), i === 0 ? { title, body } : {});
+        await cache.delete(base + i);
+        count++;
+      }
+      if (!meta.files && (body || title)){
+        lastNote = await apiCreate({ title: title === body ? "" : title, body });
+        count++;
+      }
+      await drop();
+    }catch(err){ console.error(err); failed = true; }
+  }
+  if (lastNote){
+    await loadNotes(); render();
+    const r = viewport.getBoundingClientRect();
+    zoom = Math.max(zoom, 0.8);
+    pan.x = r.width / 2 - lastNote.x * zoom; pan.y = r.height / 2 - lastNote.y * zoom;
+    applyTransform(); saveView();
+  }
+  if (failed) toast("No se pudo clavar lo que compartiste. Se reintenta al volver a abrir el corcho.", { duration: 5000 });
+  else if (count) toast(count === 1 ? "Clavada en el corcho ✓" : `${count} notas clavadas ✓`);
+}
+
+// --- papelera ---
+async function openTrash(){
+  let data;
+  try{
+    const r = checkAuth(await fetch("/api/trash"));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    data = await r.json();
+  }catch(err){ toast("No se pudo abrir la papelera"); return; }
+  const left = n => {
+    const d = Math.ceil((n.deleted_at + data.days * 86400000 - Date.now()) / 86400000);
+    return d > 1 ? `Quedan ${d} días` : "Se borra hoy";
+  };
+  $("#trashList").innerHTML = data.notes.length
+    ? `<p class="trash-tip">Las notas borradas se guardan ${data.days} días y después se eliminan solas.</p>` + data.notes.map(n => `
+      <div class="trash-item">
+        ${n.image_path ? `<img src="/media/${esc(n.id)}" alt="">` : `<span class="trash-paper" style="background:${esc(n.color || COLORS[0])}"></span>`}
+        <div class="trash-text"><b>${esc(n.title || (n.body || "").slice(0, 60) || "Foto")}</b><small>${esc((n.title ? n.body || "" : "").slice(0, 90))}</small><small>${left(n)}</small></div>
+        <button class="btn ghost" data-restore="${esc(n.id)}">Restaurar</button>
+      </div>`).join("")
+    : `<p class="trash-tip">No hay nada en la papelera.</p>`;
+  $("#trashOverlay").classList.add("open");
+}
+$("#trashBtn").onclick = openTrash;
+$("#trashClose").onclick = () => $("#trashOverlay").classList.remove("open");
+$("#trashOverlay").onclick = async (e) => {
+  if (e.target.id === "trashOverlay"){ $("#trashOverlay").classList.remove("open"); return; }
+  const b = e.target.closest("[data-restore]");
+  if (!b) return;
+  b.disabled = true;
+  try{
+    const r = checkAuth(await fetch("/api/notes/" + encodeURIComponent(b.dataset.restore) + "/restore", { method:"POST" }));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    await loadNotes(); render();
+    b.closest(".trash-item").remove();
+    if (!document.querySelector(".trash-item")) $("#trashList").innerHTML = `<p class="trash-tip">No hay nada en la papelera.</p>`;
+    toast("Nota restaurada");
+  }catch(err){ b.disabled = false; toast("No se pudo restaurar"); }
+};
+
+// --- ordenar el corcho ---
+function groupsByTag(){
+  const groups = new Map();
+  for (const n of notes){
+    const k = norm(noteTags(n)[0] || "");
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(n);
+  }
+  // de la etiqueta mas usada a la menos usada, y al final las que no tienen
+  return [...groups].sort((a, b) => (a[0] === "") - (b[0] === "") || b[1].length - a[1].length).map(g => g[1]);
+}
+function groupsByLink(){
+  const near = new Map(notes.map(n => [n.id, []]));
+  for (const l of links) if (near.has(l.a) && near.has(l.b)){ near.get(l.a).push(l.b); near.get(l.b).push(l.a); }
+  const byId = new Map(notes.map(n => [n.id, n])), seen = new Set(), groups = [], loose = [];
+  for (const n of notes){
+    if (seen.has(n.id)) continue;
+    seen.add(n.id);
+    const ids = [n.id];
+    for (let i = 0; i < ids.length; i++) for (const o of near.get(ids[i])) if (!seen.has(o)){ seen.add(o); ids.push(o); }
+    if (ids.length === 1) loose.push(n); else groups.push(ids.map(id => byId.get(id)));
+  }
+  groups.sort((a, b) => b.length - a.length);
+  if (loose.length) groups.push(loose);
+  return groups;
+}
+// Cada grupo es un bloque de columnas; los bloques se acomodan en filas.
+// Devuelve el centro nuevo de cada nota, con el conjunto arrancando en 0,0.
+function layoutGroups(groups, size, aspect){
+  const GAP = 46, BLOCK_GAP = 170;
+  const blocks = groups.map(g => {
+    const cols = Math.min(g.length, Math.max(1, Math.round(Math.sqrt(g.length * 1.3))));
+    const colW = Math.max(...g.map(n => size.get(n.id).w));
+    const heights = Array(cols).fill(0), items = [];
+    for (const n of g){
+      const c = heights.indexOf(Math.min(...heights)), h = size.get(n.id).h;
+      items.push({ id: n.id, x: c * (colW + GAP) + colW / 2, y: heights[c] + h / 2 });
+      heights[c] += h + GAP;
+    }
+    return { items, w: cols * (colW + GAP) - GAP, h: Math.max(...heights) - GAP };
+  });
+  const area = blocks.reduce((s, b) => s + (b.w + BLOCK_GAP) * (b.h + BLOCK_GAP), 0);
+  const rowW = Math.max(Math.sqrt(area * aspect), ...blocks.map(b => b.w));
+  const out = [];
+  let x = 0, y = 0, rowH = 0, width = 0;
+  for (const b of blocks){
+    if (x > 0 && x + b.w > rowW){ x = 0; y += rowH + BLOCK_GAP; rowH = 0; }
+    for (const it of b.items) out.push({ id: it.id, x: x + it.x, y: y + it.y });
+    width = Math.max(width, x + b.w);
+    x += b.w + BLOCK_GAP;
+    rowH = Math.max(rowH, b.h);
+  }
+  return { out, width, height: y + rowH };
+}
+async function savePositions(list){
+  for (let i = 0; i < list.length; i += 500){
+    const r = checkAuth(await fetch("/api/notes/positions", {
+      method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ positions: list.slice(i, i + 500) })
+    }));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+  }
+}
+// Lleva las notas a posiciones nuevas, con la vista acompañando.
+async function moveNotesTo(list){
+  const to = new Map(list.map(p => [p.id, p]));
+  for (const n of notes){ const p = to.get(n.id); if (p){ n.x = p.x; n.y = p.y; } }
+  const from = { x: pan.x, y: pan.y, zoom };
+  fitAll();
+  const saving = savePositions(list).catch(() => toast("No se pudo guardar el orden nuevo"));
+  if (!REDUCE_MOTION){
+    const view = { ...from }, end = { x: pan.x, y: pan.y, zoom };
+    interacting = true;
+    document.body.classList.add("arranging");
+    await new Promise(done => {
+      const tl = gsap.timeline({ onUpdate: drawStrings, onComplete: done });
+      tl.to(view, { ...end, duration: 0.9, ease: "power2.inOut", onUpdate: () => { pan.x = view.x; pan.y = view.y; zoom = view.zoom; applyTransform(); } }, 0);
+      const step = Math.min(0.03, 0.6 / Math.max(1, list.length));
+      list.forEach((p, i) => {
+        const el = cardEl(p.id);
+        if (el) tl.to(el, { left: p.x, top: p.y, duration: 0.75, ease: "power3.inOut" }, i * step);
+      });
+    });
+    document.body.classList.remove("arranging");
+    interacting = false;
+  }
+  render();
+  await saving;
+}
+async function arrange(mode){
+  $("#arrangeMenu").classList.remove("open");
+  if (isReadOnly || notes.length < 2){ if (!isReadOnly) toast("Hacen falta al menos dos notas"); return; }
+  if (mode === "links" && !links.length){ toast("Todavía no hay hilos: arrastrá la chinche de una nota hasta otra"); return; }
+  // las ocultas por un filtro tambien se acomodan: se muestran un instante para medirlas
+  const size = new Map();
+  document.querySelectorAll("#world .card").forEach(el => { el.style.display = ""; });
+  for (const n of notes){ const el = cardEl(n.id); size.set(n.id, { w: el ? el.offsetWidth : 240, h: el ? el.offsetHeight : 200 }); }
+  applySearchFilter();
+  const r = viewport.getBoundingClientRect();
+  const { out, width, height } = layoutGroups(mode === "tags" ? groupsByTag() : groupsByLink(), size, r.width / r.height);
+  // Lo dibujado en el corcho no se mueve: las notas van al costado, para no taparlo
+  const free = marks.filter(m => !(m.kind === "sticker" && m.data.note)).map(m =>
+    m.kind === "sticker" ? { x2: m.x + m.size / 2, y1: m.y - m.size / 2 } : markBox(m));
+  const cx = notes.reduce((s, n) => s + (n.x ?? 0), 0) / notes.length, cy = notes.reduce((s, n) => s + (n.y ?? 0), 0) / notes.length;
+  const ox = free.length ? Math.max(...free.map(b => b.x2)) + 140 : cx - width / 2;
+  const oy = free.length ? Math.min(...free.map(b => b.y1)) : cy - height / 2;
+  const before = notes.map(n => ({ id: n.id, x: n.x ?? 0, y: n.y ?? 0 }));
+  const undo = () => moveNotesTo(before.filter(p => notes.some(n => n.id === p.id)));
+  await moveNotesTo(out.map(p => ({ id: p.id, x: Math.round(p.x + ox), y: Math.round(p.y + oy) })));
+  pushUndo("Orden deshecho", undo);
+  toast("Corcho ordenado", {
+    action: "Deshacer", duration: 7000,
+    onAction: () => { const i = undoStack.findIndex(u => u.run === undo); if (i >= 0) undoStack.splice(i, 1); undo(); },
+  });
+}
+$("#arrangeBtn").onclick = () => $("#arrangeMenu").classList.toggle("open");
+$("#arrangeMenu").onclick = (e) => { const b = e.target.closest("[data-arrange]"); if (b) arrange(b.dataset.arrange); };
+
 function applySearchFilter(){
   const q = norm($("#search").value.trim());
   const cards = $("#world").querySelectorAll(".card");
@@ -1312,7 +1861,8 @@ function openDetail(n, sourceEl){
   $("#detailContent").innerHTML=`
     ${n.image_path?`<img src="/media/${n.id}" style="width:100%;border-radius:12px;margin-bottom:14px;display:block">`:""}
     ${n.title?`<h2>${esc(n.title)}</h2>`:""}
-    <div class="body-full">${linkify(n.body)}</div>
+    <div class="body-full${parseItems(n.body).length ? " list" : ""}" data-note="${esc(n.id)}">${bodyHtml(n, true)}</div>
+    ${clipHtml(n, true)}
     ${n.tags?`<div style="font-family:var(--hand);font-size:18px;color:var(--accent-dk);margin-top:10px">${esc(n.tags)}</div>`:""}
     ${n.remind_at?`<div style="font-size:13px;font-weight:600;color:var(--accent-dk);margin-top:10px">⏰ ${fdatetime(n.remind_at)}${n.reminded?" (ya avisado)":""}</div>`:""}
     <div style="font-size:11px;color:var(--mut);margin-top:8px">${srcBadge(n)}${fdate(n.created)}</div>
@@ -1361,7 +1911,8 @@ $("#saveEdit").onclick=async ()=>{
   const paper=$("#paperInput").value;
   const reminderVal=$("#reminderInput").value;
   const remindAt = reminderVal ? new Date(reminderVal).getTime() : null;
-  if(!body && !title){ toast("Escribí algo primero"); return; }
+  const hasPhoto = editingId && (notes.find(n => n.id === editingId) || {}).image_path;
+  if(!body && !title && !hasPhoto){ toast("Escribí algo primero"); return; }
   let id = editingId;
   if(editingId){
     await apiUpdate(editingId, { title, body, tags, color:pickedColor, paper });
@@ -1375,6 +1926,28 @@ $("#saveEdit").onclick=async ()=>{
   toast(editingId?"Nota actualizada ✓":"Clavada en el corcho ✓");
   editingId=null;
 };
+// "☑ Lista": convierte en items los renglones elegidos (o empieza uno)
+$("#listBtn").onclick = () => {
+  const t = $("#bodyInput"), v = t.value;
+  const from = v.lastIndexOf("\n", t.selectionStart - 1) + 1;
+  const nl = v.indexOf("\n", t.selectionEnd), to = nl < 0 ? v.length : nl;
+  const lines = v.slice(from, to).split("\n");
+  const out = lines.map(l => ITEM_RE.test(l) || (!l.trim() && lines.length > 1) ? l : "- " + l).join("\n");
+  t.setRangeText(out, from, to, "end");
+  t.focus();
+};
+// Enter dentro de una lista sigue con otro item; en un item vacio, la termina
+$("#bodyInput").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+  const t = e.target, at = t.selectionStart;
+  if (at !== t.selectionEnd) return;
+  const from = t.value.lastIndexOf("\n", at - 1) + 1, line = t.value.slice(from, at);
+  const empty = /^\s*[-*•]\s+(\[[ xX]?\]\s*)?$/.test(line), m = line.match(ITEM_RE);
+  if (!empty && !m) return;
+  e.preventDefault();
+  if (empty) t.setRangeText("", from, at, "end");
+  else t.setRangeText("\n" + m[1] + "- ", at, at, "end");
+});
 $("#search").oninput = applySearchFilter;
 $("#search").addEventListener("keydown", (e) => { if (e.key === "Enter") focusFirstMatch(); });
 $("#world").addEventListener("click", async (e) => {
@@ -1388,6 +1961,12 @@ $("#world").addEventListener("click", async (e) => {
   if (del){
     e.stopPropagation();
     await deleteWithUndo(del.dataset.del);
+    return;
+  }
+  const box = e.target.closest("[data-item]");
+  if (box){
+    const n = notes.find(x => x.id === box.closest(".card").dataset.id);
+    if (n) toggleItem(n, Number(box.dataset.item));
     return;
   }
   const doneBtn = e.target.closest("[data-done]");
@@ -1412,6 +1991,8 @@ function playDoneToggle(n, cardEl){
 }
 $("#detailOverlay").onclick=async (e)=>{
   if(e.target.id==="detailOverlay"||e.target.hasAttribute("data-close")){ $("#detailOverlay").classList.remove("open"); return; }
+  // en el detalle alcanza con tocar cualquier parte del renglon
+  const li=e.target.closest(".li"); if(li && !e.target.closest("a")){ const n=notes.find(x=>x.id===li.closest("[data-note]").dataset.note); if(n) toggleItem(n, Number(li.dataset.line)); return; }
   const go=e.target.closest("[data-goto]"); if(go){ $("#detailOverlay").classList.remove("open"); openNoteById(go.dataset.goto); return; }
   const ul=e.target.closest("[data-unlink]"); if(ul){ $("#detailOverlay").classList.remove("open"); await cutLink(ul.dataset.unlink); return; }
   const ed=e.target.closest("[data-edit]"); if(ed){ const n=notes.find(x=>x.id===ed.dataset.edit); $("#detailOverlay").classList.remove("open"); openEditor(n); return; }
@@ -1430,7 +2011,7 @@ $("#exportBtn").onclick=async ()=>{
   // las fotos van embebidas en el backup, asi el archivo se restaura solo
   const out = await Promise.all(notes.map(async n=>{
     const copy = { ...n };
-    delete copy.image_path; delete copy.telegram_chat_id; delete copy.telegram_message_id;
+    delete copy.preview; delete copy.image_path; delete copy.telegram_chat_id; delete copy.telegram_message_id;
     if(n.image_path){
       try{
         const r = await fetch("/media/"+encodeURIComponent(n.id));
@@ -1440,7 +2021,7 @@ $("#exportBtn").onclick=async ()=>{
     return copy;
   }));
   const backup = {
-    version: 3, notes: out, links: links.map(l => ({ a: l.a, b: l.b })),
+    version: 4, notes: out, links: links.map(l => ({ a: l.a, b: l.b })),
     marks: marks.map(({ id, ...m }) => m),
   };
   const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"});
@@ -1462,7 +2043,7 @@ $("#importFile").onchange=(e)=>{
     const bLinks = d && Array.isArray(d.links) ? d.links : [];
     const bMarks = d && Array.isArray(d.marks) ? d.marks : [];
     if(!bNotes){ toast("Archivo inválido"); return; }
-    const extra = bMarks.length ? ` (y ${bMarks.length} trazo${bMarks.length===1?"":"s"}/texto${bMarks.length===1?"":"s"} escritos en el corcho)` : "";
+    const extra = bMarks.length ? ` (y ${bMarks.length} trazo${bMarks.length===1?"":"s"}/texto${bMarks.length===1?"":"s"}/stickers del corcho)` : "";
     if(!confirm(`¿Importar ${bNotes.length} nota${bNotes.length===1?"":"s"}${extra} al corcho? Se suman a lo que ya tenés.`)) return;
     try{
       const res = checkAuth(await fetch("/api/notes/import", {
@@ -1471,7 +2052,7 @@ $("#importFile").onchange=(e)=>{
       if(!res.ok) throw new Error("HTTP "+res.status);
       const { imported, marks: importedMarks = 0 } = await res.json();
       await loadNotes(); render();
-      toast(`${imported} nota${imported===1?"":"s"} importada${imported===1?"":"s"}` + (importedMarks ? ` + ${importedMarks} trazos/textos` : ""));
+      toast(`${imported} nota${imported===1?"":"s"} importada${imported===1?"":"s"}` + (importedMarks ? ` + ${importedMarks} trazos/textos/stickers` : ""));
     }catch(err){ toast("No se pudo importar el backup"); }
   };
   r.readAsText(f);
@@ -1490,6 +2071,15 @@ document.addEventListener("keydown",e=>{
   const toolKeys = { v: "move", h: "move", m: "marker", p: "marker", t: "text", e: "eraser" };
   const k = e.key.toLowerCase();
   if (toolKeys[k]){ setTool(toolKeys[k]); return; }
+  if (k === "s"){ $("#stickerBtn").click(); return; }
+  if (e.key === "Escape" && selectedSticker){ selectSticker(null); return; }
+  if ((e.key === "Delete" || e.key === "Backspace") && selectedSticker){
+    e.preventDefault();
+    const id = selectedSticker;
+    selectSticker(null);
+    eraseCommit([id]);
+    return;
+  }
   if (e.key === "Escape" && selection.length){ setSelection([]); return; }
   if (e.key === "Escape" && tool !== "move"){ setTool("move"); return; }
   if ((e.key === "Delete" || e.key === "Backspace") && selection.length){
@@ -1569,7 +2159,7 @@ viewport.addEventListener("pointerdown", (e) => {
 });
 // doble clic en el corcho vacio: un texto ahi mismo
 viewport.addEventListener("dblclick", (e) => {
-  if (tool !== "move" || isReadOnly || e.target.closest(".card") || e.target.closest(".mark-text") || e.target.closest(".mark-selection") || e.target.closest("[data-cut]")) return;
+  if (tool !== "move" || isReadOnly || e.target.closest(".card") || e.target.closest(".mark-text") || e.target.closest(".sticker") || e.target.closest(".mark-selection") || e.target.closest("[data-cut]")) return;
   editText(null, eventWorld(e));
 });
 viewport.addEventListener("pointermove", (e) => {
@@ -1715,7 +2305,7 @@ if ("serviceWorker" in navigator) {
 }
 
 setTool("move");
-loadMe();
+const meReady = loadMe();
 loadNotes().then(() => {
   initView();
   render();
@@ -1724,4 +2314,9 @@ loadNotes().then(() => {
     openNoteById(params.get("note"));
     history.replaceState(null, "", "/");
   }
-});
+  if (params.get("share")){
+    history.replaceState(null, "", "/");
+    if (params.get("share") === "error") toast("No se pudo recibir lo compartido. Probá de nuevo.", { duration: 4000 });
+  }
+  return meReady.then(takeShared);
+}).catch(err => console.error(err));

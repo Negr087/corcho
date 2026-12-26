@@ -12,6 +12,8 @@ const {
   purgeDeletedNotes,
 } = require("./db");
 
+const { purgePreviews } = require("./linkPreview");
+
 const TRASH_DAYS = 7;
 
 // --- Web Push (notificaciones del navegador) ---
@@ -27,7 +29,7 @@ if (pushEnabled) {
 }
 
 function noteLabel(note) {
-  return note.title || (note.body || "").slice(0, 80) || "Nota";
+  return note.title || (note.body || "").slice(0, 80) || (note.image_path ? "Foto" : "Nota");
 }
 
 // Resultado de cada canal: "ok" (entregado), "dead" (no tiene sentido
@@ -111,6 +113,7 @@ function startReminders({ telegram } = {}) {
     for (const img of purgeDeletedNotes(TRASH_DAYS * 24 * 60 * 60 * 1000)) {
       fs.unlink(path.join(IMAGES_DIR, img), () => {});
     }
+    purgePreviews();
   }
 
   setInterval(tick, 60 * 1000);
@@ -131,4 +134,4 @@ function snoozeTarget(kind, now = new Date()) {
   return null;
 }
 
-module.exports = { startReminders, pushEnabled, snoozeTarget, noteLabel };
+module.exports = { startReminders, pushEnabled, snoozeTarget, noteLabel, TRASH_DAYS };

@@ -2,12 +2,18 @@ const { DatabaseSync } = require("node:sqlite");
 const path = require("path");
 const fs = require("fs");
 const { emitChange } = require("./events");
+const { setItem } = require("./checklist");
 
-const dataDir = path.join(__dirname, "..", "data");
+// CORCHO_DATA_DIR: otra carpeta de datos, para probar sin tocar la real
+const dataDir = process.env.CORCHO_DATA_DIR || path.join(__dirname, "..", "data");
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
 const IMAGES_DIR = path.join(dataDir, "images");
 if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true });
+
+// fotos de las vistas previas de links (ver server/linkPreview.js)
+const PREVIEWS_DIR = path.join(dataDir, "previews");
+if (!fs.existsSync(PREVIEWS_DIR)) fs.mkdirSync(PREVIEWS_DIR, { recursive: true });
 
 const db = new DatabaseSync(path.join(dataDir, "corcho.db"));
 
@@ -68,8 +74,11 @@ db.exec(`
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS links_pair ON links (owner, a, b)");
 
 // Lo que se escribe directo sobre el corcho: trazos de marcador (kind
-// "stroke", data = { points: [[x, y, presion], ...], pen }) y textos sueltos
-// (kind "text", data = { text }). Todo en coordenadas del lienzo.
+// "stroke", data = { points: [[x, y, presion], ...], pen }), textos sueltos
+// (kind "text", data = { text }) y stickers (kind "sticker", data = { sticker,
+// rot, note }). Todo en coordenadas del lienzo, salvo los stickers pegados a
+// una nota (data.note): esos guardan la distancia al centro de la nota, asi
+// se mueven con ella.
 db.exec(`
   CREATE TABLE IF NOT EXISTS marks (
     id TEXT PRIMARY KEY,
@@ -103,6 +112,19 @@ db.exec(`
     owner TEXT NOT NULL,
     subscription TEXT NOT NULL,
     created INTEGER NOT NULL
+  )
+`);
+
+// Vistas previas de links, por URL. ok = 0: no se pudo leer (se reintenta).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS link_previews (
+    url TEXT PRIMARY KEY,
+    ok INTEGER NOT NULL,
+    title TEXT,
+    description TEXT,
+    site TEXT,
+    image TEXT,
+    fetched_at INTEGER NOT NULL
   )
 `);
 
@@ -252,6 +274,33 @@ function updateNotePosition(id, owner, x, y) {
   return changed(res, owner);
 }
 
+// Mueve muchas notas de una (al ordenar el corcho): todas o ninguna, y un
+// solo aviso a las paginas abiertas.
+function updateNotePositions(owner, positions) {
+  const stmt = db.prepare("UPDATE notes SET x = ?, y = ? WHERE id = ? AND owner = ?");
+  let moved = 0;
+  db.exec("BEGIN");
+  try {
+    for (const p of positions) moved += Number(stmt.run(p.x, p.y, p.id, owner).changes);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  if (moved) emitChange(owner);
+  return moved;
+}
+
+// Tilda o destilda un item de una lista. Devuelve la nota, null si no existe
+// o false si ese item ya no esta en esa linea.
+function setNoteItem(id, owner, line, text, checked) {
+  const note = getNote(id, owner);
+  if (!note) return null;
+  const body = setItem(note.body, line, text, checked);
+  if (body === null) return false;
+  return updateNoteBody(id, owner, { body });
+}
+
 function updateNoteDone(id, owner, done) {
   const res = db.prepare("UPDATE notes SET done = ? WHERE id = ? AND owner = ?").run(done ? 1 : 0, id, owner);
   return changed(res, owner);
@@ -299,6 +348,17 @@ function deleteNote(id, owner) {
   return changed(res, owner);
 }
 
+function listTrash(owner) {
+  return db
+    .prepare("SELECT * FROM notes WHERE owner = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC")
+    .all(owner);
+}
+
+// Como getNote, pero tambien encuentra lo que esta en la papelera.
+function getNoteOrTrashed(id, owner) {
+  return db.prepare("SELECT * FROM notes WHERE id = ? AND owner = ?").get(id, owner);
+}
+
 function restoreNote(id, owner) {
   const res = db
     .prepare("UPDATE notes SET deleted_at = NULL WHERE id = ? AND owner = ? AND deleted_at IS NOT NULL")
@@ -321,6 +381,11 @@ function purgeDeletedNotes(olderThanMs) {
   ).run(cutoff, cutoff);
   db.prepare("DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?").run(cutoff);
   db.prepare("DELETE FROM marks WHERE deleted_at IS NOT NULL AND deleted_at < ?").run(cutoff);
+  // stickers que estaban pegados a una nota que ya no existe
+  db.exec(
+    `DELETE FROM marks WHERE kind = 'sticker' AND json_extract(data, '$.note') IS NOT NULL
+       AND json_extract(data, '$.note') NOT IN (SELECT id FROM notes)`
+  );
   return images;
 }
 
@@ -395,10 +460,16 @@ function rowToMark(r) {
   return { id: r.id, kind: r.kind, x: r.x, y: r.y, color: r.color, size: r.size, data: JSON.parse(r.data), created: r.created };
 }
 
+// Un sticker pegado a una nota se va a la papelera (y vuelve) con ella.
 function listMarks(owner) {
   return db
-    .prepare("SELECT * FROM marks WHERE owner = ? AND deleted_at IS NULL ORDER BY created ASC")
-    .all(owner)
+    .prepare(
+      `SELECT * FROM marks WHERE owner = ? AND deleted_at IS NULL
+         AND NOT (kind = 'sticker' AND json_extract(data, '$.note') IS NOT NULL
+                  AND json_extract(data, '$.note') NOT IN (SELECT id FROM notes WHERE owner = ? AND deleted_at IS NULL))
+       ORDER BY created ASC`
+    )
+    .all(owner, owner)
     .map(rowToMark);
 }
 
@@ -436,6 +507,29 @@ function deleteMark(id, owner) {
 
 function restoreMark(id, owner) {
   return changed(db.prepare("UPDATE marks SET deleted_at = NULL WHERE id = ? AND owner = ?").run(id, owner), owner);
+}
+
+function getPreview(url) {
+  return db.prepare("SELECT * FROM link_previews WHERE url = ?").get(url);
+}
+
+function savePreview(url, { ok, title, description, site, image }) {
+  db.prepare(
+    "INSERT OR REPLACE INTO link_previews (url, ok, title, description, site, image, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run(url, ok ? 1 : 0, title || "", description || "", site || "", image || null, Date.now());
+}
+
+function listPreviews() {
+  return db.prepare("SELECT url, image FROM link_previews").all();
+}
+
+function deletePreview(url) {
+  db.prepare("DELETE FROM link_previews WHERE url = ?").run(url);
+}
+
+// Textos con links de todas las notas (papelera incluida: se pueden restaurar)
+function allNoteTexts() {
+  return db.prepare("SELECT title, body FROM notes WHERE body LIKE '%http%' OR title LIKE '%http%'").all();
 }
 
 function addPushSubscription(owner, subscription) {
@@ -497,6 +591,16 @@ module.exports = {
   createNote,
   updateNote,
   updateNotePosition,
+  updateNotePositions,
+  setNoteItem,
+  listTrash,
+  getNoteOrTrashed,
+  PREVIEWS_DIR,
+  getPreview,
+  savePreview,
+  listPreviews,
+  deletePreview,
+  allNoteTexts,
   updateNoteDone,
   updateNoteSize,
   updateNoteBody,

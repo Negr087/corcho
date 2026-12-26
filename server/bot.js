@@ -12,6 +12,7 @@ const {
   restoreNote,
   updateNoteDone,
   updateNoteBody,
+  setNoteItem,
   setTelegramMessageRef,
   findNoteByTelegramMessage,
   setReminder,
@@ -21,6 +22,7 @@ const {
 } = require("./db");
 const { transcribeAudioFile } = require("./transcribe");
 const { deriveNote, parseReminderTime, detectReminderIntent } = require("./noteHeuristics");
+const { parseItems } = require("./checklist");
 const { snoozeTarget, noteLabel } = require("./reminders");
 
 async function ocrImage(imagePath) {
@@ -56,13 +58,30 @@ function buildWeeklySummary(owner) {
     msg += `\nPendientes (${pending.length}):\n`;
     msg += pending
       .slice(0, 12)
-      .map((n) => `• ${n.title || n.body.slice(0, 50)}`)
+      .map((n) => `• ${noteLabel(n).slice(0, 60)}`)
       .join("\n");
     if (pending.length > 12) msg += `\n… y ${pending.length - 12} más`;
   } else {
     msg += `\nNo tenés nada pendiente 🎉`;
   }
   return msg;
+}
+
+// --- listas tildables: un boton por item ---
+const MAX_ITEM_BUTTONS = 40;
+const itemHash = (text) => crypto.createHash("sha1").update(text).digest("hex").slice(0, 6);
+// callback_data = "item:<nota>:<linea>:<huella del texto>". La huella evita
+// tildar otra cosa si la nota se edito despues de mandar los botones.
+function itemRows(note) {
+  return parseItems(note.body)
+    .slice(0, MAX_ITEM_BUTTONS)
+    .map((it) => [
+      { text: `${it.checked ? "✅" : "⬜️"} ${it.text}`.slice(0, 60), callback_data: `item:${note.id}:${it.line}:${itemHash(it.text)}` },
+    ]);
+}
+function itemKeyboard(note) {
+  const rows = itemRows(note);
+  return rows.length ? { reply_markup: { inline_keyboard: rows } } : {};
 }
 
 // Mapea id numerico de Telegram -> email (dueño del corcho al que van sus
@@ -110,6 +129,7 @@ function startBot() {
   bot
     .setMyCommands([
       { command: "listar", description: "Ver las últimas notas" },
+      { command: "lista", description: "Tildar la última lista con cosas pendientes" },
       { command: "borrar", description: "Borrar la última nota que agregué" },
       { command: "recordar", description: "Poner un recordatorio, ej: mañana a las 10" },
     ])
@@ -131,6 +151,7 @@ function startBot() {
         "Si decís o escribís algo como 'recordame mañana a las 10 que...' lo detecto solo y te pongo el recordatorio. También podés pedirlo aparte:\n\n" +
         "Comandos:\n" +
         "/listar - ver las ultimas notas\n" +
+        "/lista - tildar la ultima lista (una lista es un texto con renglones que empiezan con '- ')\n" +
         "/borrar - borrar la ultima nota que mandaste (se puede deshacer)\n" +
         "/recordar <cuando> - poner un recordatorio (respondiendo a una nota, o si no a la ultima). Ej: /recordar mañana a las 10, /recordar en 2 horas, /recordar el lunes a las 9 de la mañana"
     );
@@ -143,8 +164,21 @@ function startBot() {
       bot.sendMessage(msg.chat.id, "El corcho esta vacio.");
       return;
     }
-    const text = notes.map((n, i) => `${i + 1}. ${n.title || n.body.slice(0, 40)}`).join("\n");
+    const text = notes.map((n, i) => `${i + 1}. ${noteLabel(n).slice(0, 60)}`).join("\n");
     bot.sendMessage(msg.chat.id, text);
+  });
+
+  // Trae la ultima lista con algo sin tildar, tambien si se hizo en la web.
+  bot.onText(/^\/lista(@\w+)?\s*$/i, async (msg) => {
+    if (!isAllowed(msg)) return;
+    const note = listNotes(ownerFor(msg)).find((n) => !n.done && parseItems(n.body).some((it) => !it.checked));
+    if (!note) {
+      bot.sendMessage(msg.chat.id, "No hay listas pendientes. Para hacer una, mandame renglones que empiecen con guion:\n\nCompras\n- leche\n- pan");
+      return;
+    }
+    const sent = await bot.sendMessage(msg.chat.id, `📝 ${noteLabel(note)}`, itemKeyboard(note));
+    // para poder responder a este mensaje; si la nota ya tenia el suyo, no se pisa
+    if (!note.telegram_message_id) setTelegramMessageRef(note.id, msg.chat.id, sent.message_id);
   });
 
   bot.onText(/^\/borrar/, (msg) => {
@@ -230,9 +264,9 @@ function startBot() {
         const target = findNoteByTelegramMessage(owner, msg.chat.id, msg.reply_to_message.message_id);
         if (target) {
           const { title, body, tags } = deriveNote(msg.text);
-          updateNoteBody(target.id, owner, { title, body, tags });
+          const updated = updateNoteBody(target.id, owner, { title, body, tags });
           const reminderNote = applyAutoReminder(target.id, owner, msg.text);
-          bot.sendMessage(msg.chat.id, `Nota actualizada ✓${reminderNote}`);
+          bot.sendMessage(msg.chat.id, `Nota actualizada ✓${reminderNote}`, itemKeyboard(updated));
           return;
         }
       }
@@ -242,7 +276,8 @@ function startBot() {
       const reminderNote = applyAutoReminder(note.id, owner, msg.text);
       const sent = await bot.sendMessage(
         msg.chat.id,
-        `Clavada en el corcho ✓${tags ? `\nEtiquetas: ${tags}` : ""}${reminderNote}`
+        `Clavada en el corcho ✓${tags ? `\nEtiquetas: ${tags}` : ""}${reminderNote}`,
+        itemKeyboard(note)
       );
       setTelegramMessageRef(note.id, msg.chat.id, sent.message_id);
       return;
@@ -332,7 +367,7 @@ function startBot() {
   // callback_data = "<accion>:<id de nota>"
   bot.on("callback_query", async (query) => {
     const owner = owners.get(String(query.from.id));
-    const [action, noteId] = String(query.data || "").split(":");
+    const [action, noteId, itemLine, hash] = String(query.data || "").split(":");
     const answer = (text) => bot.answerCallbackQuery(query.id, { text }).catch(() => {});
     if (!owner || !noteId) return answer("No autorizado");
 
@@ -358,6 +393,24 @@ function startBot() {
       finish("(esta nota ya no está en el corcho)");
       return answer("Esa nota ya no existe");
     }
+    if (action === "item") {
+      const it = parseItems(note.body).find((x) => x.line === Number(itemLine) && itemHash(x.text) === hash);
+      const updated = it ? setNoteItem(noteId, owner, it.line, it.text, !it.checked) : null;
+      // redibuja los items y deja como estaban los demas botones (los del recordatorio)
+      const others = ((query.message && query.message.reply_markup) || { inline_keyboard: [] }).inline_keyboard.filter(
+        (row) => !row.some((b) => String(b.callback_data).startsWith("item:"))
+      );
+      if (query.message) {
+        bot
+          .editMessageReplyMarkup(
+            { inline_keyboard: [...itemRows(updated || note), ...others] },
+            { chat_id: query.message.chat.id, message_id: query.message.message_id }
+          )
+          .catch(() => {});
+      }
+      if (!updated) return answer("La lista cambió, ya la actualicé");
+      return answer(it.checked ? "Destildado" : "Listo ✓");
+    }
     if (action === "done") {
       updateNoteDone(noteId, owner, true);
       finish("✅ Marcada como hecha");
@@ -373,13 +426,14 @@ function startBot() {
     return answer();
   });
 
-  const reminderButtons = (noteId) => ({
+  const reminderButtons = (note) => ({
     reply_markup: {
       inline_keyboard: [
+        ...itemRows(note),
         [
-          { text: "✓ Hecha", callback_data: `done:${noteId}` },
-          { text: "+1 hora", callback_data: `snooze1h:${noteId}` },
-          { text: "Mañana 9hs", callback_data: `tomorrow:${noteId}` },
+          { text: "✓ Hecha", callback_data: `done:${note.id}` },
+          { text: "+1 hora", callback_data: `snooze1h:${note.id}` },
+          { text: "Mañana 9hs", callback_data: `tomorrow:${note.id}` },
         ],
       ],
     },
@@ -396,7 +450,7 @@ function startBot() {
         kind === "nag"
           ? `⏰ Sigue pendiente: ${noteLabel(note)}\n\nMarcala como hecha o posponela si todavía no podés.`
           : `⏰ Recordatorio: ${noteLabel(note)}`,
-        reminderButtons(note.id)
+        reminderButtons(note)
       ),
   };
 

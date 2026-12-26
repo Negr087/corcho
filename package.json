@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node --experimental-sqlite server/index.js",
     "dev": "node --experimental-sqlite --watch server/index.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --experimental-sqlite --test test/*.test.js"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.4.0",
